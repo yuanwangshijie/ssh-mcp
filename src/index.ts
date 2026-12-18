@@ -11,7 +11,8 @@ const INSTRUCTIONS = [
   "server 参数传服务器名；单服务器可省略，多服务器必填，不确定时先调用 ssh_list_servers。",
   "只读排查：ssh_probe → ssh_list_dir → ssh_read_file / ssh_exec。",
   "长耗时命令用 ssh_exec_start，再用 ssh_task_output 按 nextOffset 增量读取，ssh_task_list 查看状态。",
-  "写操作默认不存在；若存在（SSH_ALLOW_WRITE=true），必须由用户在对话中明确同意后才可传 confirm=true。",
+  "只读模式（SSH_ALLOW_WRITE=false）下 ssh_exec / ssh_exec_start 可执行任意命令（包括变更），调用前必须获得用户明确同意并传 confirm=true；文件写类工具在此模式不注册。",
+  "写模式（SSH_ALLOW_WRITE=true）下命令执行免 confirm，文件写类工具仍需用户明确同意后传 confirm=true。",
 ].join("\n");
 
 function log(...args: unknown[]): void {

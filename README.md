@@ -107,11 +107,11 @@ npx -y @yuanwangshijie/ssh-mcp doctor
 |---|---|---|
 | `ssh_list_servers` | 无 | 列出已配置服务器（host、端口、用户、认证方式、默认目录） |
 | `ssh_probe` | `server?` | 实时探测：hostname、当前用户、`uname -a` |
-| `ssh_exec` | `command`, `cwd?`, `timeoutMs?`, `server?` | 执行命令，返回 exitCode/stdout/stderr；超时或输出超限会标注 |
+| `ssh_exec` | `command`, `cwd?`, `timeoutMs?`, `server?`, `confirm?` | 执行命令，返回 exitCode/stdout/stderr；超时或输出超限会标注；只读模式下需 `confirm=true` |
 | `ssh_list_dir` | `path?`, `server?` | 列出远端目录（类型、大小、权限、修改时间），最多 500 项 |
 | `ssh_read_file` | `path`, `offset?`, `limit?`, `server?` | 按行分段读取（默认第 1 行起 200 行）；文件 > 5MB 时请用 `ssh_exec` 配合 head/tail/sed |
 | `ssh_task_list` | `server?` | 列出后台任务及状态 |
-| `ssh_exec_start` | `command`, `cwd?`, `server?` | 后台启动长耗时命令，返回 `taskId` 与 `nextOffset` |
+| `ssh_exec_start` | `command`, `cwd?`, `server?`, `confirm?` | 后台启动长耗时命令，返回 `taskId` 与 `nextOffset`；只读模式下需 `confirm=true` |
 | `ssh_task_output` | `taskId`, `offset?`, `tailLines?`, `server?` | 读取后台任务输出；建议传上次的 `nextOffset` 作为 `offset` 增量读取 |
 
 ### 写操作（需 `SSH_ALLOW_WRITE=true`，且每次调用都必须传 `confirm=true`）
@@ -126,7 +126,7 @@ npx -y @yuanwangshijie/ssh-mcp doctor
 
 ## 安全提示
 
-- `ssh_exec` 默认可执行任意命令，可修改系统的命令会真实生效，请由用户确认命令效果。
-- 写类工具默认**完全不注册**；设置 `SSH_ALLOW_WRITE=true` 开启后仍需每次显式传 `confirm=true`。
+- 只读模式（默认，`SSH_ALLOW_WRITE=false`）：文件写类工具不注册；`ssh_exec` / `ssh_exec_start` 仍可执行命令（包括变更），但每次调用必须由用户明确同意后传 `confirm=true`。
+- 写模式（`SSH_ALLOW_WRITE=true`）：文件写类工具注册，命令执行免 `confirm`；文件写类工具每次调用仍需显式传 `confirm=true`。
 - 建议生产环境配置 `SSH_<名称>_HOST_FINGERPRINT` 校验主机指纹。
 - `ssh_task_output` 每个任务保留最近 512KB 输出，超出会丢弃最早部分并在 `droppedChars` 中体现。
