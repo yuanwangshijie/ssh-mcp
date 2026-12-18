@@ -1,0 +1,53 @@
+{
+  "name": "@yuanwangshijie/ssh-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for SSH：一个进程接入多个 SSH 服务器，执行命令、管理后台任务、读写与传输远端文件",
+  "type": "module",
+  "bin": {
+    "ssh-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "npm run build",
+    "prepublishOnly": "npm run build",
+    "doctor": "node dist/index.js doctor",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.17.0",
+    "ssh2": "^1.15.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ssh2": "^1.15.0",
+    "typescript": "^5.7.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "ssh",
+    "sftp",
+    "remote",
+    "ai"
+  ],
+  "license": "MIT",
+  "author": "yuanwangshijie",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yuanwangshijie/ssh-mcp.git"
+  },
+  "homepage": "https://github.com/yuanwangshijie/ssh-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/yuanwangshijie/ssh-mcp/issues"
+  },
+  "engines": {
+    "node": ">=18.17"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
