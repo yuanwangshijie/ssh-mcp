@@ -11,7 +11,7 @@
 - **连接复用** —— 每台服务器懒建一条连接，保活、断线自动重连一次
 - **后台任务** —— 长耗时命令后台启动，按 offset 增量读取输出，可取消
 - **为 AI 设计** —— 输出按字节上限截断（避免挤爆上下文），读文件按行分段返回
-- **写操作双重闸门** —— 写类工具默认不注册，开启后每个调用仍需 `confirm=true`
+- **两级权限** —— 只读模式（默认）只注册只读工具；`SSH_ALLOW_WRITE=true` 进入可写（管理员）模式，注册全部工具并自动允许所有操作
 - **零外部依赖** —— 底层用纯 JS 的 `ssh2`，不依赖本机 OpenSSH
 
 ## 环境要求
@@ -101,32 +101,32 @@ npx -y @yuanwangshijie/ssh-mcp doctor
 
 ## 工具列表
 
-### 只读与执行
+### 只读工具（默认模式 `SSH_ALLOW_WRITE=false` 也注册）
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
 | `ssh_list_servers` | 无 | 列出已配置服务器（host、端口、用户、认证方式、默认目录） |
 | `ssh_probe` | `server?` | 实时探测：hostname、当前用户、`uname -a` |
-| `ssh_exec` | `command`, `cwd?`, `timeoutMs?`, `server?`, `confirm?` | 执行命令，返回 exitCode/stdout/stderr；超时或输出超限会标注；只读模式下需 `confirm=true` |
 | `ssh_list_dir` | `path?`, `server?` | 列出远端目录（类型、大小、权限、修改时间），最多 500 项 |
-| `ssh_read_file` | `path`, `offset?`, `limit?`, `server?` | 按行分段读取（默认第 1 行起 200 行）；文件 > 5MB 时请用 `ssh_exec` 配合 head/tail/sed |
+| `ssh_read_file` | `path`, `offset?`, `limit?`, `server?` | 按行分段读取（默认第 1 行起 200 行）；文件 > 5MB 时请开启写模式后用 `ssh_exec` 配合 head/tail/sed |
 | `ssh_task_list` | `server?` | 列出后台任务及状态 |
-| `ssh_exec_start` | `command`, `cwd?`, `server?`, `confirm?` | 后台启动长耗时命令，返回 `taskId` 与 `nextOffset`；只读模式下需 `confirm=true` |
 | `ssh_task_output` | `taskId`, `offset?`, `tailLines?`, `server?` | 读取后台任务输出；建议传上次的 `nextOffset` 作为 `offset` 增量读取 |
 
-### 写操作（需 `SSH_ALLOW_WRITE=true`，且每次调用都必须传 `confirm=true`）
+### 写操作（需 `SSH_ALLOW_WRITE=true`，可写模式自动允许）
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `ssh_write_file` | `path`, `content`, `encoding?`, `mode?`, `server?`, `confirm` | 覆盖写入远端文件（不自动创建父目录） |
-| `ssh_edit_file` | `path`, `oldString`, `newString`, `replaceAll?`, `server?`, `confirm` | 按串替换并保留权限；匹配多处且未传 `replaceAll` 时拒绝执行 |
-| `ssh_upload` | `localPath`, `remotePath`, `server?`, `confirm` | SFTP 上传本地文件到远端（覆盖目标） |
-| `ssh_download` | `remotePath`, `localPath`, `server?`, `confirm` | SFTP 下载远端文件到本地（覆盖本地文件，自动创建父目录） |
-| `ssh_task_cancel` | `taskId`, `server?`, `confirm` | 终止后台任务（先 SIGTERM 进程组，再 SIGKILL） |
+| `ssh_exec` | `command`, `cwd?`, `timeoutMs?`, `server?` | 执行命令，返回 exitCode/stdout/stderr；超时或输出超限会标注 |
+| `ssh_exec_start` | `command`, `cwd?`, `server?` | 后台启动长耗时命令，返回 `taskId` 与 `nextOffset` |
+| `ssh_write_file` | `path`, `content`, `encoding?`, `mode?`, `server?` | 覆盖写入远端文件（不自动创建父目录）；覆盖已有文件前建议先备份（如 `cp -a <path> <path>.bak`） |
+| `ssh_edit_file` | `path`, `oldString`, `newString`, `replaceAll?`, `server?` | 按串替换并保留权限；匹配多处且未传 `replaceAll` 时拒绝执行 |
+| `ssh_upload` | `localPath`, `remotePath`, `server?` | SFTP 上传本地文件到远端（覆盖目标） |
+| `ssh_download` | `remotePath`, `localPath`, `server?` | SFTP 下载远端文件到本地（覆盖本地文件，自动创建父目录） |
+| `ssh_task_cancel` | `taskId`, `server?` | 终止后台任务（先 SIGTERM 进程组，再 SIGKILL） |
 
 ## 安全提示
 
-- 只读模式（默认，`SSH_ALLOW_WRITE=false`）：文件写类工具不注册；`ssh_exec` / `ssh_exec_start` 仍可执行命令（包括变更），但每次调用必须由用户明确同意后传 `confirm=true`。
-- 写模式（`SSH_ALLOW_WRITE=true`）：文件写类工具注册，命令执行免 `confirm`；文件写类工具每次调用仍需显式传 `confirm=true`。
+- 只读模式（默认，`SSH_ALLOW_WRITE=false`）：不注册任何写工具（`ssh_exec`、`ssh_exec_start`、`ssh_write_file`、`ssh_edit_file`、`ssh_upload`、`ssh_download`、`ssh_task_cancel` 均不可用），仅保留只读查看类工具。
+- 写模式（`SSH_ALLOW_WRITE=true`）：管理员级别，注册全部工具并自动允许所有操作（含命令执行与文件写入），无需传 confirm。
 - 建议生产环境配置 `SSH_<名称>_HOST_FINGERPRINT` 校验主机指纹。
 - `ssh_task_output` 每个任务保留最近 512KB 输出，超出会丢弃最早部分并在 `droppedChars` 中体现。
