@@ -46,7 +46,7 @@ async function main(): Promise<void> {
   });
   process.on("exit", shutdown);
 
-  await server.connect(new StdioServerTransport());
+  await server.connect(new StdioServerTransport(process.stdin, process.stdout, { maxBufferSize: 16 * 1024 * 1024 }));
   log(
     `ready -> ${cfg.servers.map((item) => `${item.name}:${item.username}@${item.host}:${item.port}`).join(", ")} write=${cfg.allowWrite ? "on" : "off"}`,
   );

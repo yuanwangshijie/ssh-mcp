@@ -1,4 +1,6 @@
-import { readFile } from "node:fs/promises";
+import { chmod, lstat as lstatLocal, readFile, rename as renameLocal, unlink as unlinkLocal } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import ssh2 from "ssh2";
@@ -58,6 +60,42 @@ function normalizeFingerprint(value: string): string {
   const trimmed = value.trim().replace(/^SHA256:/i, "");
   if (/^[0-9a-f]{64}$/i.test(trimmed)) return trimmed.toLowerCase();
   return Buffer.from(trimmed, "base64").toString("hex").toLowerCase();
+}
+
+function knownHostPatternMatches(pattern: string, value: string): boolean {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`).test(value);
+}
+
+function knownHostEntryMatches(pattern: string, value: string): boolean {
+  if (!pattern.startsWith("|1|")) return knownHostPatternMatches(pattern, value);
+  const [, , saltRaw, hashRaw] = pattern.split("|");
+  if (!saltRaw || !hashRaw) return false;
+  const actual = createHmac("sha1", Buffer.from(saltRaw, "base64")).update(value).digest();
+  return actual.equals(Buffer.from(hashRaw, "base64"));
+}
+
+function loadKnownHostHashes(host: string, port: number): { allowed: Set<string>; revoked: Set<string> } {
+  const target = port === 22 ? host : `[${host}]:${port}`;
+  const allowed = new Set<string>();
+  const revoked = new Set<string>();
+  const content = readFileSync(path.join(os.homedir(), ".ssh", "known_hosts"), "utf8");
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const fields = trimmed.split(/\s+/);
+    const marker = fields[0]?.startsWith("@") ? fields.shift() : undefined;
+    if (!fields[0] || !fields[1] || !fields[2]) continue;
+    const patterns = fields[0].split(",");
+    if (patterns.some((item) => item.startsWith("!") && knownHostEntryMatches(item.slice(1), target))) continue;
+    if (!patterns.some((item) => !item.startsWith("!") && knownHostEntryMatches(item, target))) continue;
+    const parsed = ssh2.utils.parseKey(`${fields[1]} ${fields[2]}`);
+    if (!parsed || parsed instanceof Error || typeof parsed === "string" || Array.isArray(parsed)) continue;
+    const hash = createHash("sha256").update(parsed.getPublicSSH()).digest("hex");
+    if (marker === "@revoked") revoked.add(hash);
+    else if (marker !== "@cert-authority") allowed.add(hash);
+  }
+  return { allowed, revoked };
 }
 
 async function resolvePrivateKey(raw: string): Promise<string> {
@@ -160,6 +198,7 @@ export class SshClient {
         keepaliveInterval: 15000,
         keepaliveCountMax: 3,
       };
+      this.handshakeError = undefined;
       if (entry.hostFingerprint) {
         const expected = normalizeFingerprint(entry.hostFingerprint);
         cfg.hostHash = "sha256";
@@ -171,9 +210,29 @@ export class SshClient {
           );
           return false;
         };
+      } else {
+        cfg.hostHash = "sha256";
+        try {
+          const known = loadKnownHostHashes(entry.host, entry.port);
+          cfg.hostVerifier = (hashedKey: string) => {
+            const actual = normalizeFingerprint(hashedKey);
+            if (known.revoked.has(actual)) {
+              this.handshakeError = new Error(`主机密钥已被 known_hosts 标记为撤销：${entry.host}`);
+              return false;
+            }
+            if (known.allowed.has(actual)) return true;
+            this.handshakeError = new Error(
+              `主机 ${entry.host}:${entry.port} 不在 known_hosts 中或密钥已变化；请更新 known_hosts 或配置主机指纹`,
+            );
+            return false;
+          };
+        } catch (error) {
+          this.handshakeError = new Error(
+            `无法读取 known_hosts 校验主机密钥：${error instanceof Error ? error.message : String(error)}`,
+          );
+          cfg.hostVerifier = () => false;
+        }
       }
-      this.handshakeError = undefined;
-
       return await new Promise<SshClientConn>((resolve, reject) => {
         const client = new Client();
         let settled = false;
@@ -253,7 +312,8 @@ export class SshClient {
     command: string,
     opts: { cwd?: string; timeoutMs?: number; maxBytes?: number } = {},
   ): Promise<ExecResult> {
-    const full = `${cwdPrefix(opts.cwd)}${command}`;
+    const inner = `${cwdPrefix(opts.cwd)}${command}`;
+    const full = `echo __SSH_MCP_EXEC_PID__$$; exec sh -c ${shellQuote(inner)}`;
     const timeoutMs = opts.timeoutMs ?? this.entry.timeoutMs;
     const maxBytes = opts.maxBytes ?? this.config.maxOutputBytes;
     return this.withConnection(
@@ -274,12 +334,16 @@ export class SshClient {
             let exitCode: number | null = null;
             let signal: string | undefined;
             let timedOut = false;
+            let pid: number | undefined;
+            let pidParsed = false;
+            let head = Buffer.alloc(0);
 
             const finish = () => {
               if (settled) return;
               settled = true;
               clearTimeout(timer);
               clearTimeout(closeTimer);
+              if (!pidParsed && head.length > 0) out.push(head);
               resolve({
                 exitCode,
                 signal,
@@ -299,15 +363,37 @@ export class SshClient {
 
             const timer = setTimeout(() => {
               timedOut = true;
-              try {
-                stream.close();
-              } catch {
-                // ignore
-              }
-              finish();
+              void (async () => {
+                if (pid) await this.terminateRemoteProcess(pid).catch(() => undefined);
+                try {
+                  stream.close();
+                } catch {
+                  // ignore
+                }
+                finish();
+              })();
             }, timeoutMs);
 
-            stream.on("data", (chunk: Buffer) => out.push(chunk));
+            stream.on("data", (chunk: Buffer) => {
+              if (pidParsed) {
+                out.push(chunk);
+                return;
+              }
+              head = Buffer.concat([head, chunk]);
+              const nl = head.indexOf(0x0a);
+              if (nl >= 0) {
+                const line = head.subarray(0, nl).toString("ascii").replace(/\r$/, "");
+                const match = /^__SSH_MCP_EXEC_PID__(\d+)$/.exec(line);
+                if (match) pid = Number(match[1]);
+                pidParsed = true;
+                out.push(head.subarray(nl + 1));
+                head = Buffer.alloc(0);
+              } else if (head.length > 256) {
+                pidParsed = true;
+                out.push(head);
+                head = Buffer.alloc(0);
+              }
+            });
             stream.stderr.on("data", (chunk: Buffer) => err.push(chunk));
             stream.on("exit", (code: number | null, sig?: string) => {
               exitCode = code;
@@ -330,6 +416,22 @@ export class SshClient {
           });
         }),
     );
+  }
+
+  private async terminateRemoteProcess(pid: number): Promise<void> {
+    const conn = await this.getConnection();
+    const command = `kill -TERM -${pid} 2>/dev/null || kill -TERM ${pid} 2>/dev/null; sleep 0.2; kill -KILL -${pid} 2>/dev/null || kill -KILL ${pid} 2>/dev/null; true`;
+    await new Promise<void>((resolve) => {
+      conn.exec(command, (error, stream) => {
+        if (error) {
+          resolve();
+          return;
+        }
+        stream.resume();
+        stream.on("close", resolve);
+        stream.on("error", resolve);
+      });
+    });
   }
 
   async startTask(command: string, opts: { cwd?: string } = {}): Promise<TaskSnapshot> {
@@ -570,14 +672,50 @@ export class SshClient {
     remotePath: string,
     data: Buffer | string,
     mode?: number,
+    atomic = true,
   ): Promise<void> {
     const sftp = await this.getSftp();
     const buffer = typeof data === "string" ? Buffer.from(data, "utf8") : data;
-    await new Promise<void>((resolve, reject) => {
-      const callback = (error?: Error | null) => (error ? reject(error) : resolve());
-      if (mode !== undefined) sftp.writeFile(remotePath, buffer, { mode }, callback);
-      else sftp.writeFile(remotePath, buffer, callback);
-    });
+    const writeDirect = (target: string) =>
+      new Promise<void>((resolve, reject) => {
+        const callback = (error?: Error | null) => (error ? reject(error) : resolve());
+        if (mode !== undefined) sftp.writeFile(target, buffer, { mode }, callback);
+        else sftp.writeFile(target, buffer, callback);
+      });
+
+    if (!atomic) {
+      await writeDirect(remotePath);
+      return;
+    }
+
+    let existing: any;
+    try {
+      existing = await new Promise<any>((resolve, reject) => {
+        sftp.lstat(remotePath, (error, value) => (error ? reject(error) : resolve(value)));
+      });
+    } catch {
+      existing = undefined;
+    }
+    if (existing && (existing.isSymbolicLink?.() || existing.isFile?.() === false)) {
+      await writeDirect(remotePath);
+      return;
+    }
+
+    const effectiveMode = mode ?? (typeof existing?.mode === "number" ? existing.mode & 0o777 : undefined);
+    const tempPath = `${remotePath}.tmp-${randomUUID()}`;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const callback = (error?: Error | null) => (error ? reject(error) : resolve());
+        if (effectiveMode !== undefined) sftp.writeFile(tempPath, buffer, { mode: effectiveMode }, callback);
+        else sftp.writeFile(tempPath, buffer, callback);
+      });
+      await new Promise<void>((resolve, reject) => {
+        sftp.rename(tempPath, remotePath, (error) => (error ? reject(error) : resolve()));
+      });
+    } catch (error) {
+      await new Promise<void>((resolve) => sftp.unlink(tempPath, () => resolve()));
+      throw error;
+    }
   }
 
   async editFile(
@@ -585,6 +723,7 @@ export class SshClient {
     oldString: string,
     newString: string,
     replaceAll: boolean,
+    atomic = true,
   ): Promise<{ replacements: number; size: number }> {
     if (!oldString) throw new Error("oldString 不能为空");
     const sftp = await this.getSftp();
@@ -610,21 +749,70 @@ export class SshClient {
       : content.slice(0, content.indexOf(oldString)) +
         newString +
         content.slice(content.indexOf(oldString) + oldString.length);
-    await this.writeFile(remotePath, next, stats.mode & 0o777);
+    if (atomic) {
+      const current = await new Promise<Buffer>((resolve, reject) => {
+        sftp.readFile(remotePath, (error, data) => (error ? reject(error) : resolve(data as Buffer)));
+      });
+      if (!current.equals(buffer)) throw new Error(`文件在读取后已被修改，已拒绝覆盖：${remotePath}`);
+    }
+    await this.writeFile(remotePath, next, stats.mode & 0o777, atomic);
     return { replacements: replaceAll ? count : 1, size: Buffer.byteLength(next, "utf8") };
   }
 
-  async upload(localPath: string, remotePath: string): Promise<void> {
+  async upload(localPath: string, remotePath: string, atomic = true): Promise<void> {
     const sftp = await this.getSftp();
-    await new Promise<void>((resolve, reject) => {
-      sftp.fastPut(localPath, remotePath, (error) => (error ? reject(error) : resolve()));
-    });
+    let existing: any;
+    try {
+      existing = await new Promise<any>((resolve, reject) => {
+        sftp.lstat(remotePath, (error, value) => (error ? reject(error) : resolve(value)));
+      });
+    } catch {
+      existing = undefined;
+    }
+    if (!atomic || (existing && (existing.isSymbolicLink?.() || existing.isFile?.() === false))) {
+      await new Promise<void>((resolve, reject) => {
+        sftp.fastPut(localPath, remotePath, (error) => (error ? reject(error) : resolve()));
+      });
+      return;
+    }
+    const tempPath = `${remotePath}.tmp-${randomUUID()}`;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const options = typeof existing?.mode === "number" ? { mode: existing.mode & 0o777 } : {};
+        sftp.fastPut(localPath, tempPath, options, (error) => (error ? reject(error) : resolve()));
+      });
+      await new Promise<void>((resolve, reject) => {
+        sftp.rename(tempPath, remotePath, (error) => (error ? reject(error) : resolve()));
+      });
+    } catch (error) {
+      await new Promise<void>((resolve) => sftp.unlink(tempPath, () => resolve()));
+      throw error;
+    }
   }
 
-  async download(remotePath: string, localPath: string): Promise<void> {
+  async download(remotePath: string, localPath: string, atomic = true): Promise<void> {
     const sftp = await this.getSftp();
-    await new Promise<void>((resolve, reject) => {
-      sftp.fastGet(remotePath, localPath, (error) => (error ? reject(error) : resolve()));
-    });
+    let useAtomic = atomic;
+    let existingMode: number | undefined;
+    try {
+      const existing = await lstatLocal(localPath);
+      existingMode = existing.mode & 0o777;
+      if (existing.isSymbolicLink() || !existing.isFile()) useAtomic = false;
+    } catch {
+      // 目标不存在时直接使用原子创建。
+    }
+    const tempPath = useAtomic ? `${localPath}.tmp-${randomUUID()}` : localPath;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        sftp.fastGet(remotePath, tempPath, (error) => (error ? reject(error) : resolve()));
+      });
+      if (useAtomic) {
+        if (existingMode !== undefined) await chmod(tempPath, existingMode).catch(() => undefined);
+        await renameLocal(tempPath, localPath);
+      }
+    } catch (error) {
+      if (useAtomic) await unlinkLocal(tempPath).catch(() => undefined);
+      throw error;
+    }
   }
 }

@@ -85,7 +85,7 @@ npx -y @yuanwangshijie/ssh-mcp doctor
 | `SSH_<名称>_PASSPHRASE` | 否 | 私钥口令 |
 | `SSH_<名称>_CWD` | 否 | 默认工作目录，省略为 HOME |
 | `SSH_<名称>_TIMEOUT_MS` | 否 | 连接与命令默认超时，默认 `15000` |
-| `SSH_<名称>_HOST_FINGERPRINT` | 否 | 主机指纹校验（`SHA256:...` base64 或 hex），配置后不匹配将拒绝连接 |
+| `SSH_<名称>_HOST_FINGERPRINT` | 否 | 显式主机指纹（`SHA256:...` base64 或 hex）；省略时使用 `~/.ssh/known_hosts` 校验，未知主机拒绝连接 |
 
 只有一个实例时也可以用不带名称的单组变量：`SSH_HOST`、`SSH_PORT`、`SSH_USERNAME`、`SSH_PASSWORD`、`SSH_PRIVATE_KEY`、`SSH_PASSPHRASE`、`SSH_CWD`、`SSH_TIMEOUT_MS`、`SSH_HOST_FINGERPRINT`、`SSH_NAME`（可选，默认 `default`）。
 
@@ -116,17 +116,17 @@ npx -y @yuanwangshijie/ssh-mcp doctor
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `ssh_exec` | `command`, `cwd?`, `timeoutMs?`, `server?` | 执行命令，返回 exitCode/stdout/stderr；超时或输出超限会标注 |
+| `ssh_exec` | `command`, `cwd?`, `timeoutMs?`, `server?` | 执行命令，返回 exitCode/stdout/stderr；超时会终止远端进程组，输出超限会标注 |
 | `ssh_exec_start` | `command`, `cwd?`, `server?` | 后台启动长耗时命令，返回 `taskId` 与 `nextOffset` |
-| `ssh_write_file` | `path`, `content`, `encoding?`, `mode?`, `server?` | 覆盖写入远端文件（不自动创建父目录）；覆盖已有文件前建议先备份（如 `cp -a <path> <path>.bak`） |
-| `ssh_edit_file` | `path`, `oldString`, `newString`, `replaceAll?`, `server?` | 按串替换并保留权限；匹配多处且未传 `replaceAll` 时拒绝执行 |
-| `ssh_upload` | `localPath`, `remotePath`, `server?` | SFTP 上传本地文件到远端（覆盖目标） |
-| `ssh_download` | `remotePath`, `localPath`, `server?` | SFTP 下载远端文件到本地（覆盖本地文件，自动创建父目录） |
+| `ssh_write_file` | `path`, `content`, `encoding?`, `mode?`, `atomic?`, `server?` | 覆盖写入远端文件；普通文件默认原子替换，可用 `atomic=false` 直接写入 |
+| `ssh_edit_file` | `path`, `oldString`, `newString`, `replaceAll?`, `atomic?`, `server?` | 按串替换并保留权限；写入前检测并发修改，支持 `atomic=false` |
+| `ssh_upload` | `localPath`, `remotePath`, `atomic?`, `server?` | SFTP 上传并默认原子替换目标文件 |
+| `ssh_download` | `remotePath`, `localPath`, `atomic?`, `server?` | SFTP 下载并默认原子替换本地文件 |
 | `ssh_task_cancel` | `taskId`, `server?` | 终止后台任务（先 SIGTERM 进程组，再 SIGKILL） |
 
 ## 安全提示
 
 - 只读模式（默认，`SSH_ALLOW_WRITE=false`）：不注册任何写工具（`ssh_exec`、`ssh_exec_start`、`ssh_write_file`、`ssh_edit_file`、`ssh_upload`、`ssh_download`、`ssh_task_cancel` 均不可用），仅保留只读查看类工具。
 - 写模式（`SSH_ALLOW_WRITE=true`）：管理员级别，注册全部工具并自动允许所有操作（含命令执行与文件写入），无需传 confirm。
-- 建议生产环境配置 `SSH_<名称>_HOST_FINGERPRINT` 校验主机指纹。
+- 默认使用 `~/.ssh/known_hosts` 校验主机；生产环境也可以显式配置 `SSH_<名称>_HOST_FINGERPRINT`。
 - `ssh_task_output` 每个任务保留最近 512KB 输出，超出会丢弃最早部分并在 `droppedChars` 中体现。
